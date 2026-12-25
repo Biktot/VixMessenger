@@ -1,0 +1,63 @@
+name: Auto build VixMessenger
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  push:
+    paths: [rebrand.py, .github/workflows/auto.yml]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: vix-build
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Look for a new release
+        id: check
+        run: |
+          tag=$(gh api repos/SysAdminDoc/HushMessenger/releases/latest -q .tag_name)
+          key="$tag $(sha256sum rebrand.py | cut -d' ' -f1)"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          if [ "$key" != "$(cat built.txt 2>/dev/null)" ]; then echo "new=yes" >> "$GITHUB_OUTPUT"; fi
+      - if: steps.check.outputs.new == 'yes'
+        uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '21' }
+      - if: steps.check.outputs.new == 'yes'
+        uses: gradle/actions/setup-gradle@v4
+      - name: Build and publish
+        if: steps.check.outputs.new == 'yes'
+        env:
+          TAG: ${{ steps.check.outputs.tag }}
+          KEY: ${{ steps.check.outputs.key }}
+        run: |
+          set -e
+          git clone --depth 1 --branch "$TAG" https://github.com/SysAdminDoc/HushMessenger src
+          export VERSION="${TAG#v}-vix.$GITHUB_RUN_NUMBER"
+          pip install pillow
+          cd src
+          python3 ../rebrand.py
+          sed -i "s/^version=.*/version=$VERSION/" gradle.properties
+          ./gradlew :patches:buildAndroid
+          cd ..
+          file=$(ls src/patches/build/libs/*.mpp | head -1)
+          gh release create "v$VERSION" "$file" --title "VixMessenger $VERSION" --notes "Built from HushMessenger $TAG"
+          cp src/patches-list.json .
+          export URL="https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION/$(basename "$file")"
+          python3 - <<'PY'
+          import json, os, datetime
+          json.dump({"created_at": datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S"),
+                     "description": "VixMessenger " + os.environ["VERSION"],
+                     "download_url": os.environ["URL"], "signature_download_url": "",
+                     "version": os.environ["VERSION"]}, open("patches-bundle.json", "w"), indent=2)
+          PY
+          echo "$KEY" > built.txt
+          git config user.name github-actions
+          git config user.email github-actions@github.com
+          git add patches-bundle.json patches-list.json built.txt
+          git commit -m "VixMessenger $VERSION"
+          git push
