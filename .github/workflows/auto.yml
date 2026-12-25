@@ -3,6 +3,7 @@ on:
   schedule:
     - cron: '17 */6 * * *'
   push:
+    branches: [main]
     paths: [rebrand.py, .github/workflows/auto.yml]
   workflow_dispatch:
 permissions:
@@ -11,56 +12,79 @@ concurrency: vix-build
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
-      - name: Look for new changes
-        id: check
-        run: |
-          sha=$(git ls-remote https://github.com/SysAdminDoc/HushMessenger refs/heads/main | cut -f1)
-          test -n "$sha"
-          key="$sha $(sha256sum rebrand.py | cut -d' ' -f1)"
-          echo "key=$key" >> "$GITHUB_OUTPUT"
-          if [ "$key" != "$(cat built.txt 2>/dev/null)" ]; then echo "new=yes" >> "$GITHUB_OUTPUT"; fi
-      - if: steps.check.outputs.new == 'yes'
-        uses: actions/setup-java@v4
+      - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '21' }
-      - if: steps.check.outputs.new == 'yes'
-        uses: gradle/actions/setup-gradle@v4
-      - name: Build and publish
-        if: steps.check.outputs.new == 'yes'
-        env:
-          KEY: ${{ steps.check.outputs.key }}
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Build stable and dev
         run: |
           set -e
-          git clone --depth 1 --branch main https://github.com/SysAdminDoc/HushMessenger src
-          base=$(sed -n "s/^version=//p" src/gradle.properties)
-          export VERSION="$base-vix.$GITHUB_RUN_NUMBER"
-          export SHA=$(git -C src rev-parse --short HEAD)
+          UP=https://github.com/SysAdminDoc/HushMessenger
+          ROOT=$PWD
           pip install pillow
-          cd src
-          python3 ../rebrand.py
-          sed -i "s/^version=.*/version=$VERSION/" gradle.properties
-          ./gradlew :patches:buildAndroid
-          cd ..
-          file=$(ls src/patches/build/libs/*.mpp | head -1)
-          gh release create "v$VERSION" "$file" --title "VixMessenger $VERSION" --notes "Built from HushMessenger main $SHA"
-          cp src/patches-list.json .
-          export URL="https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION/$(basename "$file")"
-          python3 - <<'PY'
+          git config --global user.name github-actions
+          git config --global user.email github-actions@github.com
+          SCRIPT=$(sha256sum rebrand.py | cut -d' ' -f1)
+          TAG=$(gh api repos/SysAdminDoc/HushMessenger/releases/latest -q .tag_name)
+          STABLE=${TAG#v}
+          MAIN=$(git ls-remote $UP refs/heads/main | cut -f1)
+          test -n "$MAIN"
+
+          # build <upstream branch or tag> <version> <folder that gets the Morphe files> <extra gh flag>
+          build() {
+            rm -rf "$RUNNER_TEMP/src"
+            git clone -q --depth 1 --branch "$1" $UP "$RUNNER_TEMP/src"
+            cd "$RUNNER_TEMP/src"
+            python3 "$ROOT/rebrand.py"
+            sed -i "s/^version=.*/version=$2/" gradle.properties
+            ./gradlew :patches:buildAndroid
+            file=$(ls patches/build/libs/*.mpp | head -1)
+            cd "$ROOT"
+            gh release view "v$2" >/dev/null 2>&1 || gh release create "v$2" --title "VixMessenger $2" --notes "Built from HushMessenger $1" $4
+            gh release upload "v$2" "$RUNNER_TEMP/src/$file" --clobber
+            cp "$RUNNER_TEMP/src/patches-list.json" "$3/"
+            URL="https://github.com/$GITHUB_REPOSITORY/releases/download/v$2/$(basename "$file")" VER="$2" OUT="$3/patches-bundle.json" python3 -c '
           import json, os, datetime
-          json.dump({"created_at": datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S"),
-                     "description": "VixMessenger " + os.environ["VERSION"],
-                     "download_url": os.environ["URL"], "signature_download_url": "",
-                     "version": os.environ["VERSION"]}, open("patches-bundle.json", "w"), indent=2)
-          PY
-          echo "$KEY" > built.txt
-          git config user.name github-actions
-          git config user.email github-actions@github.com
-          git add patches-bundle.json patches-list.json built.txt
-          git commit -m "VixMessenger $VERSION"
-          git pull --rebase -X theirs origin "$GITHUB_REF_NAME"
-          git push
+          json.dump({"created_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S"),
+                     "description": "VixMessenger " + os.environ["VER"], "download_url": os.environ["URL"],
+                     "signature_download_url": "", "version": os.environ["VER"]}, open(os.environ["OUT"], "w"), indent=2)'
+          }
+
+          # Stable: the author's latest release, kept on main
+          if [ "$TAG $SCRIPT" != "$(cat built.txt 2>/dev/null)" ]; then
+            build "$TAG" "$STABLE" "$ROOT"
+            echo "$TAG $SCRIPT" > built.txt
+            git add built.txt patches-bundle.json patches-list.json
+            git commit -qm "Stable $STABLE"
+            git pull -q --rebase -X theirs origin main
+            git push -q origin HEAD:main
+          fi
+
+          # Dev: the author's main branch, kept on your dev branch
+          DEV=$RUNNER_TEMP/dev
+          if git ls-remote --exit-code origin refs/heads/dev >/dev/null; then
+            git fetch -q origin dev
+            git worktree add -q -B dev "$DEV" FETCH_HEAD
+          else
+            git worktree add -q --detach "$DEV"
+            git -C "$DEV" checkout -q --orphan dev
+            git -C "$DEV" rm -rqf .
+          fi
+          if [ "$MAIN $SCRIPT" != "$(cat "$DEV/built-dev.txt" 2>/dev/null)" ]; then
+            base=$(curl -fsSL "https://raw.githubusercontent.com/SysAdminDoc/HushMessenger/$MAIN/gradle.properties" | sed -n 's/^version=//p')
+            if [ "$base" = "$STABLE" ]; then
+              IFS=. read -r a b c <<< "$base"
+              base="$a.$((b+1)).0"
+            fi
+            build main "$base-dev.$GITHUB_RUN_NUMBER" "$DEV" --prerelease
+            echo "$MAIN $SCRIPT" > "$DEV/built-dev.txt"
+            git -C "$DEV" add built-dev.txt patches-bundle.json patches-list.json
+            git -C "$DEV" commit -qm "Dev build $GITHUB_RUN_NUMBER"
+            git -C "$DEV" push -q origin dev
+          fi
