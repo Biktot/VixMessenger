@@ -17,12 +17,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
-      - name: Look for a new release
+      - name: Look for new changes
         id: check
         run: |
-          tag=$(gh api repos/SysAdminDoc/HushMessenger/releases/latest -q .tag_name)
-          key="$tag $(sha256sum rebrand.py | cut -d' ' -f1)"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          sha=$(git ls-remote https://github.com/SysAdminDoc/HushMessenger refs/heads/main | cut -f1)
+          test -n "$sha"
+          key="$sha $(sha256sum rebrand.py | cut -d' ' -f1)"
           echo "key=$key" >> "$GITHUB_OUTPUT"
           if [ "$key" != "$(cat built.txt 2>/dev/null)" ]; then echo "new=yes" >> "$GITHUB_OUTPUT"; fi
       - if: steps.check.outputs.new == 'yes'
@@ -33,12 +33,13 @@ jobs:
       - name: Build and publish
         if: steps.check.outputs.new == 'yes'
         env:
-          TAG: ${{ steps.check.outputs.tag }}
           KEY: ${{ steps.check.outputs.key }}
         run: |
           set -e
-          git clone --depth 1 --branch "$TAG" https://github.com/SysAdminDoc/HushMessenger src
-          export VERSION="${TAG#v}-vix.$GITHUB_RUN_NUMBER"
+          git clone --depth 1 --branch main https://github.com/SysAdminDoc/HushMessenger src
+          base=$(sed -n "s/^version=//p" src/gradle.properties)
+          export VERSION="$base-vix.$GITHUB_RUN_NUMBER"
+          export SHA=$(git -C src rev-parse --short HEAD)
           pip install pillow
           cd src
           python3 ../rebrand.py
@@ -46,7 +47,7 @@ jobs:
           ./gradlew :patches:buildAndroid
           cd ..
           file=$(ls src/patches/build/libs/*.mpp | head -1)
-          gh release create "v$VERSION" "$file" --title "VixMessenger $VERSION" --notes "Built from HushMessenger $TAG"
+          gh release create "v$VERSION" "$file" --title "VixMessenger $VERSION" --notes "Built from HushMessenger main $SHA"
           cp src/patches-list.json .
           export URL="https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION/$(basename "$file")"
           python3 - <<'PY'
