@@ -16,6 +16,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
       - name: Look for a new release
         id: check
         run: |
@@ -60,4 +61,5 @@ jobs:
           git config user.email github-actions@github.com
           git add patches-bundle.json patches-list.json built.txt
           git commit -m "VixMessenger $VERSION"
+          git pull --rebase -X theirs origin "$GITHUB_REF_NAME"
           git push
